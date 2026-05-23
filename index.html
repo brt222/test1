@@ -1,192 +1,362 @@
 <!DOCTYPE html>
-<html>
+<html lang="tr">
 <head>
   <meta charset="UTF-8">
-  <title>PriviChat P2P</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CryptoChat P2P (E2EE)</title>
   <style>
-    body { font-family: Arial; background:#111; color:white; text-align:center; }
-    #chat { height:300px; overflow:auto; border:1px solid #444; margin:10px; padding:10px; }
-    input, button { padding:10px; margin:5px; }
+    * { box-sizing: border-box; }
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 20px; display: flex; flex-direction: column; align-items: center; }
+    .container { width: 100%; max-width: 500px; background: #1e1e1e; padding: 20px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+    h2 { text-align: center; color: #00adb5; margin-top: 0; }
+    .section { margin-bottom: 20px; padding: 15px; background: #252525; border-radius: 8px; }
+    input, button { width: 100%; padding: 12px; margin: 8px 0; border-radius: 6px; border: 1px solid #333; background: #2d2d2d; color: white; font-size: 14px; }
+    input:focus { border-color: #00adb5; outline: none; }
+    button { background: #00adb5; color: #fff; font-weight: bold; cursor: pointer; border: none; transition: 0.2s; }
+    button:hover { background: #007a80; }
+    .hidden { display: none; }
+    #chat-box { height: 250px; overflow-y: auto; border: 1px solid #333; background: #151515; padding: 10px; border-radius: 6px; margin-bottom: 10px; }
+    .msg-line { margin: 6px 0; font-size: 14px; }
+    .msg-system { color: #888; font-style: italic; }
+    .msg-me { color: #00adb5; }
+    .msg-peer { color: #ff2e63; }
+    .info-btn { background: #393e46; width: auto; display: inline-block; padding: 2px 8px; margin-left: 5px; font-size: 12px; }
+    .flex-row { display: table; width: 100%; }
+    .flex-cell { display: table-cell; vertical-align: middle; }
   </style>
 </head>
 <body>
 
-<h2>PriviChat (P2P WebRTC)</h2>
+<div class="container">
+  <h2>CryptoChat P2P (E2EE)</h2>
 
-<div>
-  Your ID: <b id="myid"></b>
+  <div id="auth-screen" class="section">
+    <h3>Kayıt Ol veya Giriş Yap</h3>
+    <input id="auth-username" placeholder="Kullanıcı Adı (Örn: berat)">
+    <input id="auth-secret" placeholder="Gizli ID (Mevcut hesabınız varsa girin, yoksa boş bırakın)">
+    <button onclick="handleAuth()">Sisteme Bağlan</button>
+  </div>
+
+  <div id="main-screen" class="section hidden">
+    <div style="background:#2d2d2d; padding:10px; border-radius:6px; margin-bottom:15px;">
+      Giriş Yapıldı: <b id="display-username" style="color:#00adb5;"></b>
+      <button class="info-btn" onclick="showSecretId()">ⓘ ID Göster</button>
+    </div>
+
+    <h3>Bir Arkadaşını Ara</h3>
+    <input id="target-username" placeholder="Aranacak Kullanıcı Adı">
+    <button onclick="searchAndCall()">Kullanıcıyı Ara ve Bağlan</button>
+
+    <div id="search-results" style="margin-top: 5px;"></div>
+
+    <hr style="border-color:#333; margin:20px 0;">
+
+    <div id="chat-box"></div>
+    <div class="flex-row">
+      <div class="flex-cell" style="width: 80%;"><input id="msg-input" placeholder="Güvenli mesaj yazın..."></div>
+      <div class="flex-cell" style="width: 20%; padding-left:5px;"><button onclick="sendChatMessage()">Gönder</button></div>
+    </div>
+  </div>
 </div>
 
-<input id="target" placeholder="target id">
-<button onclick="startCall()">Call</button>
-
-<div id="chat"></div>
-
-<input id="msg" placeholder="message">
-<button onclick="sendMsg()">Send</button>
-
 <script>
-const SERVER = "https://holy-violet-305b.fasthotp.workers.dev"; // Değiştirmeyi unutma
+const SERVER = "https://holy-violet-305b.fasthotp.workers.dev"; // Kendi Worker URL'nizi yazın
 
-// 🆔 Random ID üretimi
-const myId = Math.random().toString(36).substr(2, 9);
-document.getElementById("myid").innerText = myId;
+let myUsername = "";
+let mySecretId = "";
+let myKeyPair = null;       // ECDH Asimetrik Anahtar Çifti (Sinyalleşme şifrelemesi için)
+let sharedSecret = null;     // Ortak AES anahtarı
+let pc = null;
+let channel = null;
+let targetSecretId = "";
+let iceQueue = [];
 
-let pc;
-let channel;
-let targetId = ""; 
-let iceQueue = []; // Uzaktaki tanım (remote description) set edilmeden gelen ICE'ları tutmak için
+// 🔑 Kriptografi Yardımcı Fonksiyonları (Web Crypto API)
+async function generateKeyPair() {
+  return await window.crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    ["deriveKey"]
+  );
+}
 
-// 🛠️ WebRTC ve Olay Dinleyicilerini Başlatma Fonksiyonu
+async function exportPublicKey(key) {
+  const exported = await window.crypto.subtle.exportKey("spki", key);
+  return btoa(String.fromCharCode(...new Uint8Array(exported)));
+}
+
+async function importPublicKey(pemB64) {
+  const binaryDerString = window.atob(pemB64);
+  const binaryDer = new Uint8Array(binaryDerString.length);
+  for (let i = 0; i < binaryDerString.length; i++) {
+    binaryDer[i] = binaryDerString.charCodeAt(i);
+  }
+  return await window.crypto.subtle.importKey(
+    "spki",
+    binaryDer.buffer,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+}
+
+async function deriveSharedSecret(privateKey, publicKey) {
+  return await window.crypto.subtle.deriveKey(
+    { name: "ECDH", public: publicKey },
+    privateKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+async function encryptData(secretKey, text) {
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(text);
+  const encrypted = await window.crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: iv },
+    secretKey,
+    encoded
+  );
+  return {
+    iv: btoa(String.fromCharCode(...iv)),
+    ciphertext: btoa(String.fromCharCode(...new Uint8Array(encrypted)))
+  };
+}
+
+async function decryptData(secretKey, packed) {
+  const iv = new Uint8Array(window.atob(packed.iv).split("").map(c => c.charCodeAt(0)));
+  const ciphertext = new Uint8Array(window.atob(packed.ciphertext).split("").map(c => c.charCodeAt(0)));
+  const decrypted = await window.crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: iv },
+    secretKey,
+    ciphertext
+  );
+  return new TextDecoder().decode(decrypted);
+}
+
+// 🚪 KULLANICI GİRİŞ/KAYIT İŞLEMİ
+async function handleAuth() {
+  const username = document.getElementById("auth-username").value.trim().toLowerCase();
+  let secretId = document.getElementById("auth-secret").value.trim();
+
+  if (!username) return alert("Kullanıcı adı gerekli!");
+
+  // Eğer Secret ID girilmediyse, trilyonda bir çakışma ihtimali olan Crypto NanoID üretelim
+  if (!secretId) {
+    secretId = Array.from(window.crypto.getRandomValues(new Uint8Array(24)))
+                    .map(b => (b % 36).toString(36)).join("");
+  }
+
+  myUsername = username;
+  mySecretId = secretId;
+  myKeyPair = await generateKeyPair();
+  const pubKeyB64 = await exportPublicKey(myKeyPair.publicKey);
+
+  // Sunucuya kaydet
+  try {
+    const res = await fetch(`${SERVER}/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, secretId, publicKey: pubKeyB64 })
+    });
+    
+    if(res.ok) {
+      document.getElementById("auth-screen").classList.add("hidden");
+      document.getElementById("main-screen").classList.remove("hidden");
+      document.getElementById("display-username").innerText = `${myUsername}`;
+      addMsg("Sistem", "Sinyalleşme sunucusuna güvenli şekilde bağlanıldı.", "system");
+      startPolling();
+    } else {
+      alert("Giriş başarısız oldu.");
+    }
+  } catch(e) {
+    alert("Worker bağlantı hatası!");
+  }
+}
+
+function showSecretId() {
+  alert(`Sizin Benzersiz Gizli ID'niz (Kopyalayıp Saklayın, Şifreniz budur):\n\n${mySecretId}`);
+}
+
+// 📡 POLLING VE SİNYAL ÇÖZME
+function startPolling() {
+  setInterval(async () => {
+    try {
+      const res = await fetch(`${SERVER}/signal?secretId=${mySecretId}`);
+      const msgs = await res.json();
+      if (Array.isArray(msgs)) {
+        for (const m of msgs) {
+          await handleIncomingSignal(m);
+        }
+      }
+    } catch (err) { console.error("Sinyal alınamadı", err); }
+  }, 1200);
+}
+
+// Gelen şifreli sinyali işleme
+async function handleIncomingSignal(m) {
+  targetSecretId = m.from;
+
+  // Eğer karşı taraf ile ortak anahtarımız (sharedSecret) henüz yoksa, önce onun public key'ini bulmalıyız
+  if (!sharedSecret) {
+    await fetchAndEstablishSecret(targetSecretId);
+  }
+
+  // Sinyal paketini çöz
+  let decryptedPayloadString;
+  try {
+    decryptedPayloadString = await decryptData(sharedSecret, m.payload);
+  } catch(e) {
+    console.error("Gelen sinyal verisi çözülemedi! Yanlış anahtar.", e);
+    return;
+  }
+
+  const payload = JSON.parse(decryptedPayloadString);
+
+  if (!pc) setupPeerConnection(targetSecretId);
+
+  if (payload.type === "offer") {
+    await pc.setRemoteDescription(new RTCSessionDescription(payload.data));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await sendSignal(targetSecretId, { type: "answer", data: answer });
+
+    for (let candidate of iceQueue) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    }
+    iceQueue = [];
+  } else if (payload.type === "answer") {
+    await pc.setRemoteDescription(new RTCSessionDescription(payload.data));
+    for (let candidate of iceQueue) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    }
+    iceQueue = [];
+  } else if (payload.type === "ice") {
+    if (!pc.remoteDescription) {
+      iceQueue.push(payload.data);
+    } else {
+      await pc.addIceCandidate(new RTCIceCandidate(payload.data));
+    }
+  }
+}
+
+// 🔍 KULLANICI ARAMA VE ARAMA BAŞLATMA
+async function searchAndCall() {
+  const targetName = document.getElementById("target-username").value.trim().toLowerCase();
+  if(!targetName) return alert("İsim yazın!");
+
+  const res = await fetch(`${SERVER}/search?username=${targetName}`);
+  const users = await res.json();
+
+  const keys = Object.keys(users);
+  if(keys.length === 0) {
+    alert("Kullanıcı bulunamadı!");
+    return;
+  }
+
+  // Pop-up mantığı: Eşleşen ID'leri göster, kullanıcı doğrulasın
+  let text = `${targetName} isminde ${keys.length} kullanıcı aktif. Bağlanmak istediğiniz ID'yi seçin:\n\n`;
+  keys.forEach((id, idx) => { text += `[${idx}] ID: ${id}\n`; });
+  
+  let choice = prompt(text, "0");
+  if (choice === null) return;
+  let selectedSecretId = keys[parseInt(choice)];
+
+  if(selectedSecretId) {
+    targetSecretId = selectedSecretId;
+    await establishSecretWithPublicKey(users[selectedSecretId].publicKey);
+    
+    // WebRTC Başlat
+    setupPeerConnection(targetSecretId);
+    channel = pc.createDataChannel("secure-chat");
+    setupChannelEvents();
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await sendSignal(targetSecretId, { type: "offer", data: offer });
+  }
+}
+
+// Ortak gizli anahtarı kurma (Public key ile)
+async function establishSecretWithPublicKey(peerPubKeyB64) {
+  const importedPubKey = await importPublicKey(peerPubKeyB64);
+  sharedSecret = await deriveSharedSecret(myKeyPair.privateKey, importedPubKey);
+}
+
+// Aramayı alan kişinin, arayanın public key'ini bulup ortak anahtar üretmesi
+async function fetchAndEstablishSecret(peerSecretId) {
+  const res = await fetch(`${SERVER}/search?username=${document.getElementById("target-username").value.trim().toLowerCase() || myUsername}`);
+  const users = await res.json();
+  if (users[peerSecretId]) {
+    await establishSecretWithPublicKey(users[peerSecretId].publicKey);
+  }
+}
+
+// 📤 ŞİFRELİ SİNYAL PAKETİ GÖNDERME
+async function sendSignal(toSecretId, nativePayload) {
+  const payloadString = JSON.stringify(nativePayload);
+  // Sinyal verisini AES-GCM ile tamamen şifreliyoruz. Sunucu içeriği göremez.
+  const encryptedPayload = await encryptData(sharedSecret, payloadString);
+
+  await fetch(`${SERVER}/signal`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      fromSecretId: mySecretId,
+      toSecretId,
+      encryptedPayload
+    })
+  });
+}
+
+// 🛠️ WebRTC BAĞLANTI AYARLARI
 function setupPeerConnection(target) {
-  targetId = target;
   pc = new RTCPeerConnection({
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" } // Alternatif yedek
-    ]
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
   });
 
-  // ICE adayları bulundukça karşı tarafa gönder
   pc.onicecandidate = e => {
-    if (e.candidate && targetId) {
-      sendSignal(targetId, {
-        type: "ice",
-        data: e.candidate
-      });
+    if (e.candidate && targetSecretId) {
+      sendSignal(targetSecretId, { type: "ice", data: e.candidate });
     }
   };
 
-  // Uzaktaki kullanıcı veri kanalı açtığında yakala
   pc.ondatachannel = e => {
     channel = e.channel;
     setupChannelEvents();
   };
 }
 
-// 💬 Veri kanalı olayları
 function setupChannelEvents() {
-  channel.onopen = () => addMsg("System: Connected to peer!");
-  channel.onclose = () => addMsg("System: Disconnected.");
-  channel.onmessage = e => {
-    addMsg("Peer: " + e.data);
-  };
+  channel.onopen = () => addMsg("Sistem", "Uçtan uca (P2P) güvenli tünel kuruldu! Konuşmaya başlayabilirsiniz.", "system");
+  channel.onclose = () => addMsg("Sistem", "Bağlantı koptu.", "system");
+  channel.onmessage = e => addMsg("Arkadaşın", e.data, "peer");
 }
 
-// 📡 Polling mekanizması
-// 📡 Polling mekanizması (Güncellenmiş)
-setInterval(async () => {
-  try {
-    const res = await fetch(`${SERVER}/signal?id=${myId}`);
-    const msgs = await res.json();
+// 💬 CHAT MESAJI GÖNDERME (WebRTC Kanalı Üzerinden)
+function sendChatMessage() {
+  const input = document.getElementById("msg-input");
+  const text = input.value.trim();
+  if (!text) return;
 
-    // Gelen veri bir dizi mi kontrol et? (500 hatası veya nesne geldiyse engelle)
-    if (Array.isArray(msgs)) {
-      for (let m of msgs) {
-        await handleSignal(m);
-      }
-    } else {
-      console.warn("Sunucudan dizi yerine başka bir veri geldi:", msgs);
-    }
-  } catch (err) {
-    console.error("Signal fetch hatası:", err);
-  }
-}, 1000);
-
-// 🧠 Sinyalleri İşleme Logic'i
-async function handleSignal(m) {
-  // Eğer bağlantı henüz kurulmadıysa başlat (Aramayı alan taraf için)
-  if (!pc) {
-    setupPeerConnection(m.from);
-  }
-
-  if (m.payload.type === "offer") {
-    await pc.setRemoteDescription(new RTCSessionDescription(m.payload.data));
-    
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-
-    sendSignal(m.from, {
-      type: "answer",
-      data: answer
-    });
-
-    // Kuyrukta bekleyen ICE adayları varsa şimdi ekle
-    for (let candidate of iceQueue) {
-      await pc.addIceCandidate(new RTCIceCandidate(candidate));
-    }
-    iceQueue = [];
-
-  } else if (m.payload.type === "answer") {
-    await pc.setRemoteDescription(new RTCSessionDescription(m.payload.data));
-    
-    // Cevap geldikten sonra biriken ICE'ları ekle
-    for (let candidate of iceQueue) {
-      await pc.addIceCandidate(new RTCIceCandidate(candidate));
-    }
-    iceQueue = [];
-
-  } else if (m.payload.type === "ice") {
-    // Remote description henüz hazır değilse kuyruğa at, hazırsa direkt ekle
-    if (!pc.remoteDescription) {
-      iceQueue.push(m.payload.data);
-    } else {
-      await pc.addIceCandidate(new RTCIceCandidate(m.payload.data));
-    }
-  }
-}
-
-// 📤 Sinyal Gönderme
-function sendSignal(to, payload) {
-  fetch(`${SERVER}/signal`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      from: myId,
-      to,
-      payload
-    })
-  }).catch(err => console.error("Signal gönderilemedi:", err));
-}
-
-// 📞 Aramayı Başlatan Taraf
-async function startCall() {
-  const target = document.getElementById("target").value;
-  if (!target) return alert("Target ID girin!");
-
-  setupPeerConnection(target);
-
-  // Kanalı arayan taraf oluşturur
-  channel = pc.createDataChannel("chat");
-  setupChannelEvents();
-
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-
-  sendSignal(target, {
-    type: "offer",
-    data: offer
-  });
-}
-
-// 💬 Mesaj Gönderme
-function sendMsg() {
-  const text = document.getElementById("msg").value;
   if (channel && channel.readyState === "open") {
     channel.send(text);
-    addMsg("You: " + text);
-    document.getElementById("msg").value = "";
+    addMsg("Sen", text, "me");
+    input.value = "";
   } else {
-    alert("Bağlantı henüz hazır değil!");
+    alert("P2P tüneli henüz aktif değil!");
   }
 }
 
-function addMsg(t) {
-  const div = document.getElementById("chat");
-  div.innerHTML += "<div>" + t + "</div>";
-  div.scrollTop = div.scrollHeight;
+function addMsg(sender, text, type) {
+  const box = document.getElementById("chat-box");
+  const line = document.createElement("div");
+  line.className = `msg-line msg-${type}`;
+  line.innerHTML = `<b>${sender}:</b> ${text}`;
+  box.appendChild(line);
+  box.scrollTop = box.scrollHeight;
 }
 </script>
-
 </body>
 </html>
