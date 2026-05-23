@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>PriviChat P2P</title>
+  <style>
+    body { font-family: Arial; background:#111; color:white; text-align:center; }
+    #chat { height:300px; overflow:auto; border:1px solid #444; margin:10px; padding:10px; }
+    input, button { padding:10px; margin:5px; }
+  </style>
+</head>
+<body>
+
+<h2>PriviChat (P2P WebRTC)</h2>
+
+<div>
+  Your ID: <b id="myid"></b>
+</div>
+
+<input id="target" placeholder="target id">
+<button onclick="startCall()">Call</button>
+
+<div id="chat"></div>
+
+<input id="msg" placeholder="message">
+<button onclick="sendMsg()">Send</button>
+
+<script>
+const SERVER = "https://holy-violet-305b.fasthotp.workers.dev"; // Değiştirmeyi unutma
+
+// 🆔 Random ID üretimi
+const myId = Math.random().toString(36).substr(2, 9);
+document.getElementById("myid").innerText = myId;
+
+let pc;
+let channel;
+let targetId = ""; 
+let iceQueue = []; // Uzaktaki tanım (remote description) set edilmeden gelen ICE'ları tutmak için
+
+// 🛠️ WebRTC ve Olay Dinleyicilerini Başlatma Fonksiyonu
+function setupPeerConnection(target) {
+  targetId = target;
+  pc = new RTCPeerConnection({
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" } // Alternatif yedek
+    ]
+  });
+
+  // ICE adayları bulundukça karşı tarafa gönder
+  pc.onicecandidate = e => {
+    if (e.candidate && targetId) {
+      sendSignal(targetId, {
+        type: "ice",
+        data: e.candidate
+      });
+    }
+  };
+
+  // Uzaktaki kullanıcı veri kanalı açtığında yakala
+  pc.ondatachannel = e => {
+    channel = e.channel;
+    setupChannelEvents();
+  };
+}
+
+// 💬 Veri kanalı olayları
+function setupChannelEvents() {
+  channel.onopen = () => addMsg("System: Connected to peer!");
+  channel.onclose = () => addMsg("System: Disconnected.");
+  channel.onmessage = e => {
+    addMsg("Peer: " + e.data);
+  };
+}
+
+// 📡 Polling mekanizması
+// 📡 Polling mekanizması (Güncellenmiş)
+setInterval(async () => {
+  try {
+    const res = await fetch(`${SERVER}/signal?id=${myId}`);
+    const msgs = await res.json();
+
+    // Gelen veri bir dizi mi kontrol et? (500 hatası veya nesne geldiyse engelle)
+    if (Array.isArray(msgs)) {
+      for (let m of msgs) {
+        await handleSignal(m);
+      }
+    } else {
+      console.warn("Sunucudan dizi yerine başka bir veri geldi:", msgs);
+    }
+  } catch (err) {
+    console.error("Signal fetch hatası:", err);
+  }
+}, 1000);
+
+// 🧠 Sinyalleri İşleme Logic'i
+async function handleSignal(m) {
+  // Eğer bağlantı henüz kurulmadıysa başlat (Aramayı alan taraf için)
+  if (!pc) {
+    setupPeerConnection(m.from);
+  }
+
+  if (m.payload.type === "offer") {
+    await pc.setRemoteDescription(new RTCSessionDescription(m.payload.data));
+    
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+
+    sendSignal(m.from, {
+      type: "answer",
+      data: answer
+    });
+
+    // Kuyrukta bekleyen ICE adayları varsa şimdi ekle
+    for (let candidate of iceQueue) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    }
+    iceQueue = [];
+
+  } else if (m.payload.type === "answer") {
+    await pc.setRemoteDescription(new RTCSessionDescription(m.payload.data));
+    
+    // Cevap geldikten sonra biriken ICE'ları ekle
+    for (let candidate of iceQueue) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    }
+    iceQueue = [];
+
+  } else if (m.payload.type === "ice") {
+    // Remote description henüz hazır değilse kuyruğa at, hazırsa direkt ekle
+    if (!pc.remoteDescription) {
+      iceQueue.push(m.payload.data);
+    } else {
+      await pc.addIceCandidate(new RTCIceCandidate(m.payload.data));
+    }
+  }
+}
+
+// 📤 Sinyal Gönderme
+function sendSignal(to, payload) {
+  fetch(`${SERVER}/signal`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: myId,
+      to,
+      payload
+    })
+  }).catch(err => console.error("Signal gönderilemedi:", err));
+}
+
+// 📞 Aramayı Başlatan Taraf
+async function startCall() {
+  const target = document.getElementById("target").value;
+  if (!target) return alert("Target ID girin!");
+
+  setupPeerConnection(target);
+
+  // Kanalı arayan taraf oluşturur
+  channel = pc.createDataChannel("chat");
+  setupChannelEvents();
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+
+  sendSignal(target, {
+    type: "offer",
+    data: offer
+  });
+}
+
+// 💬 Mesaj Gönderme
+function sendMsg() {
+  const text = document.getElementById("msg").value;
+  if (channel && channel.readyState === "open") {
+    channel.send(text);
+    addMsg("You: " + text);
+    document.getElementById("msg").value = "";
+  } else {
+    alert("Bağlantı henüz hazır değil!");
+  }
+}
+
+function addMsg(t) {
+  const div = document.getElementById("chat");
+  div.innerHTML += "<div>" + t + "</div>";
+  div.scrollTop = div.scrollHeight;
+}
+</script>
+
+</body>
+</html>
